@@ -76,6 +76,10 @@ jobs:
           ../../.venv-api/bin/alembic downgrade -1
           ../../.venv-api/bin/alembic upgrade head
 
+      - name: Verify Redis 7 connectivity
+        run: |
+          .venv-api/bin/python -c "import os; from agentforge_common.redis_client import ResilientRedisClient; c = ResilientRedisClient(os.environ['REDIS_URL'], enabled=True); st = c.ping_status(); assert st['status'] == 'ok', st; c.close(); print('Redis 7 OK:', st)"
+
       - name: Run common package tests
         run: .venv-api/bin/pytest packages/common/tests -q
 

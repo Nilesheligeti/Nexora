@@ -30,11 +30,15 @@ def upgrade() -> None:
             batch_op.drop_constraint("ck_llm_providers_provider_type_valid", type_="check")
             batch_op.create_check_constraint("ck_llm_providers_provider_type_valid", _NEW_CHECK)
         return
-    op.drop_constraint(
-        "ck_llm_providers_provider_type_valid", "llm_providers", schema=SCHEMA, type_="check"
+    # Handle both the naming-convention-doubled name created by 0001 and the canonical name.
+    op.execute(
+        f"ALTER TABLE {SCHEMA}.llm_providers DROP CONSTRAINT IF EXISTS ck_llm_providers_ck_llm_providers_provider_type_valid"
     )
-    op.create_check_constraint(
-        "provider_type_valid", "llm_providers", _NEW_CHECK, schema=SCHEMA
+    op.execute(
+        f"ALTER TABLE {SCHEMA}.llm_providers DROP CONSTRAINT IF EXISTS ck_llm_providers_provider_type_valid"
+    )
+    op.execute(
+        f"ALTER TABLE {SCHEMA}.llm_providers ADD CONSTRAINT ck_llm_providers_provider_type_valid CHECK ({_NEW_CHECK})"
     )
 
 
@@ -45,9 +49,12 @@ def downgrade() -> None:
             batch_op.drop_constraint("ck_llm_providers_provider_type_valid", type_="check")
             batch_op.create_check_constraint("ck_llm_providers_provider_type_valid", _OLD_CHECK)
         return
-    op.drop_constraint(
-        "ck_llm_providers_provider_type_valid", "llm_providers", schema=SCHEMA, type_="check"
+    op.execute(
+        f"ALTER TABLE {SCHEMA}.llm_providers DROP CONSTRAINT IF EXISTS ck_llm_providers_ck_llm_providers_provider_type_valid"
     )
-    op.create_check_constraint(
-        "provider_type_valid", "llm_providers", _OLD_CHECK, schema=SCHEMA
+    op.execute(
+        f"ALTER TABLE {SCHEMA}.llm_providers DROP CONSTRAINT IF EXISTS ck_llm_providers_provider_type_valid"
+    )
+    op.execute(
+        f"ALTER TABLE {SCHEMA}.llm_providers ADD CONSTRAINT ck_llm_providers_provider_type_valid CHECK ({_OLD_CHECK})"
     )

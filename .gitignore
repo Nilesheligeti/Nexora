@@ -2,6 +2,8 @@
 .env
 .env.*
 !.env.example
+!.env.test.example
+!.env.production.example
 
 # Python
 __pycache__/
@@ -10,21 +12,26 @@ __pycache__/
 .venv/
 venv/
 .pytest_cache/
+.mypy_cache/
 .ruff_cache/
 .coverage
+coverage/
 coverage.xml
 htmlcov/
 
 # Node / Frontend
 node_modules/
+dist/
+build/
 apps/web/dist/
 *.tsbuildinfo
 
-# Local data / uploads
+# Local data / uploads / logs
 data/
 *.db
 *.sqlite
 *.sqlite3
+*.log
 
 # IDE / OS
 .vscode/

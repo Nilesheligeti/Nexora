@@ -6,7 +6,7 @@ import asyncio
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import pool
+from sqlalchemy import pool, text
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.config import get_settings
@@ -44,6 +44,8 @@ def run_migrations_offline() -> None:
         compare_type=True,
     )
     with context.begin_transaction():
+        if not sqlite:
+            context.execute(f"CREATE SCHEMA IF NOT EXISTS {APP_SCHEMA}")
         context.run_migrations()
 
 
@@ -69,6 +71,10 @@ async def run_migrations_online() -> None:
         poolclass=pool.NullPool,
     )
     async with connectable.connect() as connection:
+        if connection.dialect.name != "sqlite":
+            # Ensure target schema exists BEFORE Alembic tries to create `app.alembic_version`.
+            await connection.execute(text(f"CREATE SCHEMA IF NOT EXISTS {APP_SCHEMA}"))
+            await connection.commit()
         await connection.run_sync(do_run_migrations)
     await connectable.dispose()
 
