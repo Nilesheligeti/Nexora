@@ -1,4 +1,4 @@
-# AgentForge
+# Nexora
 
 An independent, production-structured **Multi-Agent Orchestration Platform** combining a **FastAPI Control Plane**, an internal **LangGraph AI Execution Engine**, a **React 19 + TypeScript + React Flow** frontend, **PostgreSQL 16 + pgvector**, **Redis 7**, **ChromaDB hybrid RAG**, **NetworkX Knowledge Graph**, and **MCP + Human-in-the-Loop (HITL)** execution.
 
