@@ -217,6 +217,7 @@ async def test_rate_limit_retry_auth_error_and_ollama_fallback() -> None:
 
     settings = EngineSettings(
         app_env="test",
+        ollama_base_url="http://127.0.0.1:11434",
         openai_api_key="ok-test",
         groq_api_key="wrong-key",
         deepseek_api_key="dk-test",
@@ -255,6 +256,8 @@ def test_internal_provider_endpoints_hide_secrets(tmp_path: Path) -> None:
         app_env="test",
         log_json=False,
         internal_service_secret=_SECRET,
+        database_url="",
+        ollama_base_url="http://127.0.0.1:11434",
         openai_api_key=secret_key,
         checkpoint_sqlite_path=str(tmp_path / "llm_api_ckpt.db"),
         cache_use_redis=False,
