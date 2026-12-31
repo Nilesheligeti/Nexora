@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentforge-api"
+version = "0.1.0"
+description = "AgentForge Control Plane API (auth, registries, documents, run orchestration gateway)."
+requires-python = ">=3.11"
+dependencies = [
+    "alembic>=1.14,<2",
+    "argon2-cffi>=25,<26",
+    "cryptography>=44,<51",
+    "fastapi>=0.115,<1",
+    "httpx>=0.28,<1",
+    "psycopg[binary]>=3.2,<4",
+    "pydantic>=2.10,<3",
+    "pydantic-settings>=2.7,<3",
+    "python-multipart>=0.0.18,<1",
+    "sqlalchemy[asyncio]>=2.0,<3",
+    "uvicorn[standard]>=0.34,<1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "aiosqlite>=0.20,<1",
+    "pytest>=8.3,<10",
+    "pytest-asyncio>=0.25,<2",
+]
+
+[tool.setuptools.packages.find]
+include = ["app*"]

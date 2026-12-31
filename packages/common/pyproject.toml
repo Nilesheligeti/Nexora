@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentforge-common"
+version = "0.1.0"
+description = "Shared logging, internal service auth, RFC 9457 errors, and resilient Redis utilities for AgentForge."
+requires-python = ">=3.11"
+dependencies = [
+    "PyJWT>=2.9,<3",
+    "redis>=5.2,<8",
+]
+
+[tool.setuptools.packages.find]
+include = ["agentforge_common*"]

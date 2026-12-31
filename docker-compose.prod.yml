@@ -1,0 +1,35 @@
+# Production override for docker-compose.yml
+# Usage: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+# Fails immediately if required secrets or production CORS origins are unset.
+
+services:
+  postgres:
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in production}
+    ports: []
+
+  redis:
+    ports: []
+
+  ai-engine:
+    environment:
+      APP_ENV: production
+      LOG_JSON: "true"
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:?INTERNAL_SERVICE_SECRET must be set (>= 32 chars)}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-agentforge}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:-agentforge}
+
+  api:
+    environment:
+      APP_ENV: production
+      LOG_JSON: "true"
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set (>= 32 chars)}
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:?INTERNAL_SERVICE_SECRET must be set (>= 32 chars)}
+      FIELD_ENCRYPTION_KEY: ${FIELD_ENCRYPTION_KEY:?FIELD_ENCRYPTION_KEY must be set (>= 32 chars)}
+      CORS_ORIGINS: ${CORS_ORIGINS:?CORS_ORIGINS must list explicit HTTPS frontend origins}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agentforge}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:-agentforge}
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-*}
+    ports: []
+
+  web:
+    ports:
+      - "${WEB_BIND_HOST:-0.0.0.0}:${WEB_PORT:-8080}:8080"

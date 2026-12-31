@@ -1,0 +1,36 @@
+# Secrets & environment files (NEVER copy into Docker images)
+.env
+.env.*
+!.env.example
+
+# Version control & IDE
+.git
+.github
+.vscode
+.idea
+*.md
+!README.md
+
+# Python virtualenvs, caches & tests
+.venv
+venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+.coverage
+htmlcov
+*/tests
+**/tests
+
+# Node / Frontend build caches
+node_modules
+**/node_modules
+apps/web/dist
+*.tsbuildinfo
+
+# Local runtime state & databases
+data
+*.db
+*.sqlite
+*.sqlite3

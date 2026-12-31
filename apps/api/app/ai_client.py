@@ -1,0 +1,233 @@
+"""Typed HTTP client for Control Plane -> AI Execution Engine communication."""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+import httpx
+from agentforge_common.internal_auth import mint_internal_token
+from agentforge_common.logging import get_correlation_id
+
+from app.config import ApiSettings
+
+
+class AIEngineClient:
+    def __init__(self, settings: ApiSettings) -> None:
+        self.base_url = settings.ai_engine_url.rstrip("/")
+        self.secret = settings.internal_service_secret
+        self.ttl_seconds = settings.internal_jwt_ttl_seconds
+        self.timeout_seconds = settings.service_request_timeout_seconds
+
+    def _headers(
+        self,
+        *,
+        scopes: tuple[str, ...] = ("health:read",),
+        tenant_id: str | None = None,
+        user_id: str | None = None,
+        run_id: str | None = None,
+    ) -> dict[str, str]:
+        headers = {"X-Correlation-ID": get_correlation_id()}
+        if self.secret:
+            token = mint_internal_token(
+                self.secret,
+                ttl_seconds=self.ttl_seconds,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                run_id=run_id,
+                scopes=scopes,
+            )
+            headers["Authorization"] = f"Bearer {token}"
+        return headers
+
+    async def check_health(self) -> dict[str, Any]:
+        started = time.perf_counter()
+        if not self.secret:
+            return {
+                "status": "unconfigured_auth",
+                "url": self.base_url,
+                "latency_ms": None,
+                "detail": "INTERNAL_SERVICE_SECRET is not set.",
+            }
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+                response = await client.get(
+                    f"{self.base_url}/internal/v1/healthz",
+                    headers=self._headers(scopes=("health:read",)),
+                )
+            latency_ms = round((time.perf_counter() - started) * 1000, 2)
+            if response.status_code == 200:
+                return {
+                    "status": "ok",
+                    "url": self.base_url,
+                    "latency_ms": latency_ms,
+                    "details": response.json(),
+                }
+            return {
+                "status": "error",
+                "url": self.base_url,
+                "http_status": response.status_code,
+                "latency_ms": latency_ms,
+            }
+        except Exception as exc:
+            return {
+                "status": "unreachable",
+                "url": self.base_url,
+                "latency_ms": None,
+                "error": type(exc).__name__,
+            }
+
+    async def fetch_capabilities(self) -> dict[str, Any] | None:
+        if not self.secret:
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+                response = await client.get(
+                    f"{self.base_url}/internal/v1/capabilities",
+                    headers=self._headers(scopes=("capabilities:read",)),
+                )
+            if response.status_code == 200:
+                return response.json()
+        except Exception:
+            return None
+        return None
+
+    async def list_providers(self, *, probe_ollama: bool = True) -> dict[str, Any] | None:
+        if not self.secret:
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+                response = await client.get(
+                    f"{self.base_url}/internal/v1/providers",
+                    params={"probe_ollama": str(probe_ollama).lower()},
+                    headers=self._headers(scopes=("capabilities:read",)),
+                )
+            if response.status_code == 200:
+                return response.json()
+        except Exception:
+            return None
+        return None
+
+    async def discover_models(
+        self,
+        provider: str,
+        *,
+        api_key: str | None = None,
+        base_url: str | None = None,
+    ) -> dict[str, Any]:
+        if not self.secret:
+            return {"ok": False, "error_code": "INTERNAL_AUTH_UNCONFIGURED", "detail": "INTERNAL_SERVICE_SECRET is not set."}
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+                response = await client.post(
+                    f"{self.base_url}/internal/v1/providers/{provider}/models",
+                    headers=self._headers(scopes=("models:read",)),
+                    json={"api_key": api_key, "base_url": base_url},
+                )
+            if response.status_code == 200:
+                return {"ok": True, "data": response.json()}
+            return {
+                "ok": False,
+                "status_code": response.status_code,
+                "detail": response.text[:300],
+            }
+        except Exception as exc:
+            return {"ok": False, "error_code": "AI_ENGINE_UNREACHABLE", "detail": type(exc).__name__}
+
+    async def test_provider(
+        self,
+        provider: str,
+        *,
+        api_key: str | None = None,
+        base_url: str | None = None,
+    ) -> dict[str, Any] | None:
+        if not self.secret:
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+                response = await client.post(
+                    f"{self.base_url}/internal/v1/providers/{provider}/test",
+                    headers=self._headers(scopes=("models:test",)),
+                    json={"api_key": api_key, "base_url": base_url},
+                )
+            if response.status_code == 200:
+                return response.json()
+        except Exception:
+            return None
+        return None
+
+    async def start_execution(
+        self,
+        *,
+        workspace_id: str,
+        user_id: str,
+        run_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        if not self.secret:
+            return {"ok": False, "error_code": "INTERNAL_AUTH_UNCONFIGURED", "detail": "INTERNAL_SERVICE_SECRET is not set."}
+        run_timeout = max(self.timeout_seconds, 120.0)
+        try:
+            async with httpx.AsyncClient(timeout=run_timeout) as client:
+                response = await client.post(
+                    f"{self.base_url}/internal/v1/runs",
+                    headers=self._headers(
+                        scopes=("runs:execute",),
+                        tenant_id=workspace_id,
+                        user_id=user_id,
+                        run_id=run_id,
+                    ),
+                    json=payload,
+                )
+            if response.status_code in {200, 202}:
+                return {"ok": True, "status_code": response.status_code, "data": response.json()}
+            return {
+                "ok": False,
+                "status_code": response.status_code,
+                "error_code": "AI_ENGINE_REJECTED",
+                "detail": response.text[:400],
+            }
+        except Exception as exc:
+            return {"ok": False, "error_code": "AI_ENGINE_UNREACHABLE", "detail": type(exc).__name__}
+
+    async def cancel_execution(self, *, workspace_id: str, user_id: str, run_id: str) -> dict[str, Any]:
+        if not self.secret:
+            return {"ok": False, "error_code": "INTERNAL_AUTH_UNCONFIGURED"}
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+                response = await client.post(
+                    f"{self.base_url}/internal/v1/runs/{run_id}/cancel",
+                    headers=self._headers(
+                        scopes=("runs:cancel",),
+                        tenant_id=workspace_id,
+                        user_id=user_id,
+                        run_id=run_id,
+                    ),
+                )
+            return {"ok": response.status_code in {200, 202, 404}, "status_code": response.status_code}
+        except Exception as exc:
+            return {"ok": False, "error_code": "AI_ENGINE_UNREACHABLE", "detail": type(exc).__name__}
+
+    async def resume_execution(
+        self, *, workspace_id: str, user_id: str, run_id: str, decision: dict[str, Any]
+    ) -> dict[str, Any]:
+        if not self.secret:
+            return {"ok": False, "error_code": "INTERNAL_AUTH_UNCONFIGURED"}
+        run_timeout = max(self.timeout_seconds, 120.0)
+        try:
+            async with httpx.AsyncClient(timeout=run_timeout) as client:
+                response = await client.post(
+                    f"{self.base_url}/internal/v1/runs/{run_id}/resume",
+                    headers=self._headers(
+                        scopes=("runs:resume",),
+                        tenant_id=workspace_id,
+                        user_id=user_id,
+                        run_id=run_id,
+                    ),
+                    json=decision,
+                )
+            if response.status_code in {200, 202}:
+                return {"ok": True, "status_code": response.status_code, "data": response.json()}
+            return {"ok": False, "status_code": response.status_code, "detail": response.text[:400]}
+        except Exception as exc:
+            return {"ok": False, "error_code": "AI_ENGINE_UNREACHABLE", "detail": type(exc).__name__}
