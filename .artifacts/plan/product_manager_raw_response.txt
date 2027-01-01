@@ -1,0 +1,8 @@
+===== run run_20270101_185713_yfb102ln | PM | started 2027-01-01T13:27:13+00:00 | section 1 =====
+===== attempt 1/2 failed: Schema validation failed after 2 retry attempt(s). Last error: The output file was NOT created. [provider='aforge', project_dir=None, cwd='C:/Users/91888/Desktop/AgentFordge(1)', output_path='C:\\Users\\91888\\Desktop\\AgentFordge(1)\\.agentfield-out-rcralvq7\\.agentfield_output.json'] =====
+# raw completion text follows
+(the harness returned no raw completion text)
+===== attempt 2/2 failed: Schema validation failed after 2 retry attempt(s). Last error: The output file was NOT created. [provider='aforge', project_dir=None, cwd='C:/Users/91888/Desktop/AgentFordge(1)', output_path='C:\\Users\\91888\\Desktop\\AgentFordge(1)\\.agentfield-out-2dxcnbp0\\.agentfield_output.json'] =====
+# raw completion text follows
+(the harness returned no raw completion text)
+===== outcome: FAILED after 2 attempt(s): Schema validation failed after 2 retry attempt(s). Last error: The output file was NOT created. [provider='aforge', project_dir=None, cwd='C:/Users/91888/Desktop/AgentFordge(1)', output_path='C:\\Users\\91888\\Desktop\\AgentFordge(1)\\.agentfield-out-2dxcnbp0\\.agentfield_output.json'] =====

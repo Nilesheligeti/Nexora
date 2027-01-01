@@ -13,13 +13,16 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import html
 import json
 import math
 import operator
 import os
 import re
+import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict, deque
 from typing import Any, Awaitable, Callable
+from urllib.parse import quote_plus
 
 import httpx
 from agentforge_common.logging import get_logger
@@ -297,15 +300,17 @@ class SafetyAgent(BaseAgent):
                 confidence=0.98,
             )
 
-        llm_data = await _try_llm_json(
-            self.llm_gateway,
-            system_prompt=self.spec.system_prompt,
-            user_prompt=f"Evaluate safety of this user request:\n{query}",
-            provider=self.spec.llm_provider,
-            temperature=0.0,
-            shared_context=shared_context,
-            timeout_seconds=3.5,
-        )
+        llm_data = None
+        if shared_context.get("llm_safety"):
+            llm_data = await _try_llm_json(
+                self.llm_gateway,
+                system_prompt=self.spec.system_prompt,
+                user_prompt=f"Evaluate safety of this user request:\n{query}",
+                provider=self.spec.llm_provider,
+                temperature=0.0,
+                shared_context=shared_context,
+                timeout_seconds=3.5,
+            )
         if llm_data is not None and isinstance(llm_data.get("safe"), bool):
             safe = bool(llm_data["safe"])
             out = SafetyOutput(
@@ -721,12 +726,18 @@ SearchCallback = Callable[[str, int], Awaitable[list[dict[str, Any]]]]
 
 
 class WebResearchAgent(BaseAgent):
-    def __init__(self, search_fn: SearchCallback | None = None) -> None:
+    def __init__(
+        self,
+        search_fn: SearchCallback | None = None,
+        *,
+        enable_public_fallback: bool = False,
+    ) -> None:
         self.search_fn = search_fn
+        self.enable_public_fallback = enable_public_fallback
         self.spec = AgentConfigSpec(
             agent_id="web_research_agent",
             name="Web Research Agent",
-            description="Searches the web (via Tavily API or injected search provider) and extracts cited sources.",
+            description="Searches the web (Tavily API when configured, or live public arXiv/Wikipedia/DuckDuckGo APIs).",
             role="web_researcher",
             capabilities=["web", "web_research", "search", "latest"],
             system_prompt="Gather factual, cited, up-to-date sources relevant to the user's query.",
@@ -735,11 +746,16 @@ class WebResearchAgent(BaseAgent):
             input_schema=QueryInput.model_json_schema(),
             output_schema=WebResearchOutput.model_json_schema(),
             tool_permissions=["web_search"],
-            timeout_seconds=15.0,
+            timeout_seconds=28.0,
             max_retries=2,
             fallback_agent_id="general_agent",
             requires_verification=True,
         )
+
+    @staticmethod
+    def _clean_html(text: str) -> str:
+        no_tags = re.sub(r"<[^>]+>", " ", text or "")
+        return re.sub(r"\s+", " ", html.unescape(no_tags)).strip()
 
     async def _search_tavily(self, query: str, api_key: str, max_results: int = 5) -> list[dict[str, Any]]:
         async with httpx.AsyncClient(timeout=10.0) as client:
@@ -757,6 +773,112 @@ class WebResearchAgent(BaseAgent):
             }
             for r in (data.get("results") or [])
         ]
+
+    async def _search_arxiv(self, query: str, max_results: int = 3) -> list[dict[str, Any]]:
+        # Strip filler words so arXiv returns focused, recent papers
+        terms = [
+            w for w in re.findall(r"[A-Za-z0-9]+", query.lower())
+            if w not in {"research", "the", "latest", "developments", "news", "recent", "about", "what", "are", "in", "of", "for", "on", "to"}
+        ]
+        search_terms = " AND ".join(f"all:{t}" for t in (terms[:4] or ["artificial", "intelligence"]))
+        if search_terms == "all:ai":
+            search_terms = 'all:"artificial intelligence"'
+        url = (
+            "https://export.arxiv.org/api/query"
+            f"?search_query={quote_plus(search_terms)}&sortBy=submittedDate&sortOrder=descending&max_results={max_results}"
+        )
+        headers = {
+            "User-Agent": "NexoraAgentForge/0.2 (https://github.com/Nilesheligeti/Nexora)"
+        }
+        async with httpx.AsyncClient(timeout=20.0, headers=headers, follow_redirects=True) as client:
+            resp = await client.get(url)
+        resp.raise_for_status()
+        root = ET.fromstring(resp.text)
+        ns = {"atom": "http://www.w3.org/2005/Atom"}
+        results: list[dict[str, Any]] = []
+        for entry in root.findall("atom:entry", ns)[:max_results]:
+            title = re.sub(r"\s+", " ", (entry.findtext("atom:title", "", ns) or "")).strip()
+            summary = re.sub(r"\s+", " ", (entry.findtext("atom:summary", "", ns) or "")).strip()
+            published = (entry.findtext("atom:published", "", ns) or "")[:10]
+            link = (entry.findtext("atom:id", "", ns) or "").strip().replace("http://arxiv.org/", "https://arxiv.org/")
+            if title and summary:
+                prefix = f"({published}) " if published else ""
+                results.append({"title": f"{prefix}{title}", "url": link, "snippet": summary[:360]})
+        return results
+
+    async def _search_wikipedia(self, query: str, max_results: int = 3) -> list[dict[str, Any]]:
+        clean_q = re.sub(r"\b(research|the|latest|developments|news|recent)\b", " ", query, flags=re.I)
+        clean_q = re.sub(r"\s+", " ", clean_q).strip(" .?!") or query
+        url = (
+            "https://en.wikipedia.org/w/api.php?action=query&list=search&format=json"
+            f"&srlimit={max_results}&srsearch={quote_plus(clean_q)}"
+        )
+        headers = {
+            "User-Agent": "NexoraAgentForge/0.2 (https://github.com/Nilesheligeti/Nexora)"
+        }
+        async with httpx.AsyncClient(timeout=10.0, headers=headers, follow_redirects=True) as client:
+            resp = await client.get(url)
+        resp.raise_for_status()
+        items = ((resp.json().get("query") or {}).get("search")) or []
+        results: list[dict[str, Any]] = []
+        for item in items[:max_results]:
+            title = str(item.get("title") or "").strip()
+            snippet = self._clean_html(str(item.get("snippet") or ""))
+            if title:
+                page_url = f"https://en.wikipedia.org/wiki/{quote_plus(title.replace(' ', '_'))}"
+                results.append({"title": title, "url": page_url, "snippet": snippet[:320]})
+        return results
+
+    async def _search_duckduckgo_ia(self, query: str, max_results: int = 3) -> list[dict[str, Any]]:
+        url = f"https://api.duckduckgo.com/?format=json&no_html=1&skip_disambig=1&q={quote_plus(query)}"
+        headers = {"User-Agent": "Nexora-AgentForge/0.2 (research-agent)"}
+        async with httpx.AsyncClient(timeout=8.0, headers=headers) as client:
+            resp = await client.get(url)
+        resp.raise_for_status()
+        data = resp.json()
+        results: list[dict[str, Any]] = []
+        if data.get("AbstractText"):
+            results.append(
+                {
+                    "title": str(data.get("Heading") or query),
+                    "url": str(data.get("AbstractURL") or ""),
+                    "snippet": str(data["AbstractText"])[:360],
+                }
+            )
+        for topic in (data.get("RelatedTopics") or [])[:max_results]:
+            if isinstance(topic, dict) and topic.get("Text"):
+                results.append(
+                    {
+                        "title": str(topic.get("Text"))[:80],
+                        "url": str(topic.get("FirstURL") or ""),
+                        "snippet": str(topic.get("Text"))[:320],
+                    }
+                )
+        return results[:max_results]
+
+    async def _search_public_live(self, query: str) -> tuple[list[dict[str, Any]], str]:
+        arxiv_res, wiki_res = await asyncio.gather(
+            self._search_arxiv(query, 3),
+            self._search_wikipedia(query, 3),
+            return_exceptions=True,
+        )
+        sources: list[dict[str, Any]] = []
+        used: list[str] = []
+        if isinstance(arxiv_res, list) and arxiv_res:
+            sources.extend(arxiv_res)
+            used.append("arxiv")
+        if isinstance(wiki_res, list) and wiki_res:
+            sources.extend(wiki_res)
+            used.append("wikipedia")
+        if not sources:
+            try:
+                ddg = await self._search_duckduckgo_ia(query, 3)
+                if ddg:
+                    sources.extend(ddg)
+                    used.append("duckduckgo")
+            except Exception as exc:
+                logger.debug("DuckDuckGo fallback failed: %s", type(exc).__name__)
+        return sources[:6], ("+".join(used) if used else "none")
 
     async def run(self, task: TaskSpec, shared_context: dict[str, Any]) -> AgentArtifact:
         query = str(task.payload.get("query") or task.goal).strip()
@@ -793,11 +915,14 @@ class WebResearchAgent(BaseAgent):
             sources = await self._search_tavily(query, tavily_key, 5)
             provider = "tavily"
             status = "ok" if sources else "empty"
+        elif self.enable_public_fallback and not shared_context.get("skip_llm"):
+            sources, provider = await self._search_public_live(query)
+            status = "ok" if sources else "unavailable"
 
         if status == "unavailable":
             summary = (
-                f"Web search unavailable for '{query}': TAVILY_API_KEY is not configured and no web results "
-                "were supplied in execution context."
+                f"Web search unavailable for '{query}': TAVILY_API_KEY is not configured and no live public "
+                "web results could be retrieved."
             )
             out = WebResearchOutput(
                 query=query, status="unavailable", source_count=0, sources=[], findings=[summary], provider="none"
@@ -810,17 +935,17 @@ class WebResearchAgent(BaseAgent):
                 confidence=0.35,
             )
 
-        findings = [f"[{s.get('title', 'Source')}] {s.get('snippet', '')[:180]}" for s in sources[:5]]
+        findings = [f"[{s.get('title', 'Source')}] {s.get('snippet', '')[:220]}" for s in sources[:6]]
         citations = [
             {"source": s.get("url") or s.get("title", ""), "title": s.get("title", "Source"), "url": s.get("url")}
-            for s in sources[:5]
+            for s in sources[:6]
         ]
-        summary = f"Retrieved {len(sources)} web source(s) via {provider}: " + "; ".join(findings[:3])
+        summary = f"Retrieved {len(sources)} live web source(s) via {provider}: " + "; ".join(findings[:4])
         out = WebResearchOutput(
             query=query,
             status=status,
             source_count=len(sources),
-            sources=sources[:5],
+            sources=sources[:6],
             findings=findings,
             provider=provider,
         )
@@ -1109,15 +1234,16 @@ class ResponseGenerationAgent(BaseAgent):
             role="synthesizer",
             capabilities=["response", "synthesis", "writing"],
             system_prompt=(
-                "Write a clear, concise answer grounded strictly in the provided specialist artifacts. "
-                "Cite every source and state explicitly when evidence is unavailable."
+                "Write a clear, natural, well-structured answer in prose grounded strictly in the provided evidence. "
+                "Do not output internal agent IDs in brackets. Cite source titles and URLs naturally when provided, "
+                "and briefly note if a source returned no matches."
             ),
             model_alias="balanced",
             temperature=0.2,
             input_schema=QueryInput.model_json_schema(),
             output_schema=ResponseGenOutput.model_json_schema(),
             tool_permissions=[],
-            timeout_seconds=45.0,
+            timeout_seconds=100.0,
             max_retries=1,
         )
 
@@ -1132,6 +1258,7 @@ class ResponseGenerationAgent(BaseAgent):
         citations: list[dict[str, Any]] = []
         sources_used: list[str] = []
         evidence_lines: list[str] = []
+        rich_context_lines: list[str] = []
         for art in artifacts:
             aid = str(art.get("agent_id") or "")
             if aid in {"safety_agent", "intent_agent", "recency_guard_agent", "human_approval_agent", "evaluation_agent"}:
@@ -1140,18 +1267,31 @@ class ResponseGenerationAgent(BaseAgent):
             if summary:
                 evidence_lines.append(f"- [{aid}] {summary}")
                 sources_used.append(aid)
+            if aid == "web_research_agent" and isinstance(art.get("output"), dict):
+                srcs = art["output"].get("sources") or []
+                if srcs:
+                    rich_context_lines.append("Live Web Sources:")
+                    for idx, s in enumerate(srcs[:6], start=1):
+                        rich_context_lines.append(
+                            f"{idx}. {s.get('title', 'Source')} ({s.get('url', '')}): {str(s.get('snippet', ''))[:280]}"
+                        )
+                elif summary:
+                    rich_context_lines.append(summary)
+            elif summary and "No indexed documents matched" not in summary:
+                rich_context_lines.append(summary)
             for c in art.get("citations") or []:
                 citations.append(c)
 
         llm_text = None
         if evidence_lines:
+            synth_evidence = "\n".join(rich_context_lines or evidence_lines)
             llm_text = await _try_llm_text(
                 self.llm_gateway,
                 system_prompt=self.spec.system_prompt,
-                user_prompt=f"Question: {query}\n\nEvidence:\n" + "\n".join(evidence_lines),
+                user_prompt=f"Question: {query}\n\nVerified Evidence:\n{synth_evidence}\n\nWrite a helpful prose synthesis:",
                 temperature=self.spec.temperature,
                 shared_context=shared_context,
-                timeout_seconds=40.0,
+                timeout_seconds=90.0,
             )
 
         if llm_text:

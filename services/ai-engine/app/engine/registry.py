@@ -64,6 +64,7 @@ def build_default_registry(
     llm_gateway: UnifiedLLMGateway | None = None,
     *,
     web_search_fn=None,
+    enable_public_web: bool = False,
 ) -> AgentRegistry:
     """Create a registry pre-populated with all 12 specialized agents + helpers."""
     from app.engine.agents import (
@@ -91,7 +92,7 @@ def build_default_registry(
     registry.register(QueryRewritingAgent(llm_gateway=llm_gateway))
     registry.register(RecencyGuardAgent())
     registry.register(HumanApprovalAgent())
-    registry.register(WebResearchAgent(search_fn=web_search_fn))
+    registry.register(WebResearchAgent(search_fn=web_search_fn, enable_public_fallback=enable_public_web))
     registry.register(KnowledgeGraphAgent())
     registry.register(RAGAgent())
     registry.register(MathAgent())

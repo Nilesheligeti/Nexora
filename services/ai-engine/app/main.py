@@ -131,7 +131,7 @@ def create_app(
         circuit_reset_seconds=cfg.redis_circuit_reset_seconds,
     )
     gateway = llm_gateway or UnifiedLLMGateway(cfg)
-    registry = build_default_registry(llm_gateway=gateway)
+    registry = build_default_registry(llm_gateway=gateway, enable_public_web=(cfg.app_env != "test"))
     doc_store = rag_store or HybridRAGStore(
         persist_dir=cfg.rag_persist_dir,
         embedder=build_embedder(cfg.rag_embedding_backend),

@@ -201,6 +201,19 @@ class UnifiedLLMGateway:
         )
         return await adapter.test_connectivity(timeout_seconds=timeout_seconds)
 
+    @staticmethod
+    def _select_ollama_chat_model(discovered: list[ModelInfo]) -> str:
+        """Pick the fastest suitable chat model (skip embeddings and slow thinking models when possible)."""
+        chat_models = [m for m in discovered if "embed" not in m.id.lower()]
+        if not chat_models:
+            return discovered[0].id
+        fast_chat = [
+            m for m in chat_models if "r1" not in m.id.lower() and "think" not in m.id.lower()
+        ]
+        candidates = fast_chat or chat_models
+        candidates.sort(key=lambda m: int(m.metadata.get("size_bytes") or 10**12))
+        return candidates[0].id
+
     async def generate(
         self,
         messages: list[ChatMessage],
@@ -220,11 +233,9 @@ class UnifiedLLMGateway:
         chosen_model = model or self.default_models[chosen_provider]
         if not chosen_model and chosen_provider == "ollama":
             discovered = await adapter.list_models()
-            chat_models = [m for m in discovered if "embed" not in m.id.lower()]
-            pick = chat_models or discovered
-            if not pick:
+            if not discovered:
                 raise LLMProviderError("Ollama is running but has no installed models.", provider="ollama")
-            chosen_model = pick[0].id
+            chosen_model = self._select_ollama_chat_model(discovered)
         return await adapter.generate(
             messages, model=chosen_model, temperature=temperature, max_tokens=max_tokens
         )
@@ -248,11 +259,9 @@ class UnifiedLLMGateway:
         chosen_model = model or self.default_models[chosen_provider]
         if not chosen_model and chosen_provider == "ollama":
             discovered = await adapter.list_models()
-            chat_models = [m for m in discovered if "embed" not in m.id.lower()]
-            pick = chat_models or discovered
-            if not pick:
+            if not discovered:
                 raise LLMProviderError("Ollama is running but has no installed models.", provider="ollama")
-            chosen_model = pick[0].id
+            chosen_model = self._select_ollama_chat_model(discovered)
         async for chunk in adapter.stream(
             messages, model=chosen_model, temperature=temperature, max_tokens=max_tokens
         ):
