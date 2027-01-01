@@ -44,9 +44,11 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         app.state.db = db_manager
         app.state.redis = redis_client
         app.state.ai_client = ai_client
+        await ai_client.start()
         try:
             yield
         finally:
+            await ai_client.close()
             await db_manager.dispose()
             redis_client.close()
             logger.info("Stopped AgentForge Control Plane API")

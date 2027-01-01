@@ -309,7 +309,7 @@ export interface MessageItem {
   id: string;
   role: string;
   content: string;
-  citations: Array<{ source?: string; file_name?: string; page_number?: number; snippet?: string }>;
+  citations: Array<{ source?: string; title?: string; url?: string; file_name?: string; page_number?: number; snippet?: string }>;
   execution_id: string | null;
   created_at: string;
 }

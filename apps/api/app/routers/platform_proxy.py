@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import httpx
 from agentforge_common.url_safety import validate_outbound_url
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, Field
@@ -55,16 +55,16 @@ async def _proxy_engine(
         user_id=str(ctx.user.id),
     )
     try:
-        async with httpx.AsyncClient(timeout=client.timeout_seconds) as http:
-            resp = await http.request(
-                method,
-                f"{client.base_url}{path}",
-                headers=headers,
-                json=json_body,
-                params=params,
-                files=files,
-                data=data,
-            )
+        resp = await client.http.request(
+            method,
+            f"{client.base_url}{path}",
+            headers=headers,
+            json=json_body,
+            params=params,
+            files=files,
+            data=data,
+            timeout=client.timeout_seconds,
+        )
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"AI engine unreachable ({type(exc).__name__}).") from exc
 
@@ -89,21 +89,20 @@ async def monitoring_summary(
     session: AsyncSession = Depends(get_db),
 ):
     ws = ctx.workspace_id
-    agents_count = int(
-        (await session.execute(select(func.count(Agent.id)).where(Agent.workspace_id == ws, Agent.deleted_at.is_(None)))).scalar_one()
+    # Consolidate 5 independent scalar counts into a single SQL query.
+    counts_stmt = select(
+        select(func.count(Agent.id)).where(Agent.workspace_id == ws, Agent.deleted_at.is_(None)).scalar_subquery().label("agents"),
+        select(func.count(Workflow.id)).where(Workflow.workspace_id == ws, Workflow.deleted_at.is_(None)).scalar_subquery().label("workflows"),
+        select(func.count(KnowledgeDocument.id)).where(KnowledgeDocument.workspace_id == ws, KnowledgeDocument.deleted_at.is_(None)).scalar_subquery().label("documents"),
+        select(func.count(LLMProvider.id)).where(LLMProvider.workspace_id == ws, LLMProvider.deleted_at.is_(None)).scalar_subquery().label("providers"),
+        select(func.count(ApprovalRequest.id)).where(ApprovalRequest.workspace_id == ws, ApprovalRequest.status == "PENDING").scalar_subquery().label("pending_approvals"),
     )
-    workflows_count = int(
-        (await session.execute(select(func.count(Workflow.id)).where(Workflow.workspace_id == ws, Workflow.deleted_at.is_(None)))).scalar_one()
-    )
-    docs_count = int(
-        (await session.execute(select(func.count(KnowledgeDocument.id)).where(KnowledgeDocument.workspace_id == ws, KnowledgeDocument.deleted_at.is_(None)))).scalar_one()
-    )
-    providers_count = int(
-        (await session.execute(select(func.count(LLMProvider.id)).where(LLMProvider.workspace_id == ws, LLMProvider.deleted_at.is_(None)))).scalar_one()
-    )
-    pending_approvals = int(
-        (await session.execute(select(func.count(ApprovalRequest.id)).where(ApprovalRequest.workspace_id == ws, ApprovalRequest.status == "PENDING"))).scalar_one()
-    )
+    # Run health probes concurrently while reading counts & usage.
+    db_probe_task = request.app.state.db.ping_status()
+    redis_probe_task = asyncio.to_thread(request.app.state.redis.ping_status)
+    ai_probe_task = request.app.state.ai_client.check_health(use_cache=True)
+
+    counts_row = (await session.execute(counts_stmt)).one()
     status_rows = (
         await session.execute(
             select(Execution.status, func.count(Execution.id))
@@ -124,18 +123,21 @@ async def monitoring_summary(
         )
     ).one()
 
-    db_status = await request.app.state.db.ping_status()
-    redis_status = request.app.state.redis.ping_status()
-    ai_status = await request.app.state.ai_client.check_health()
+    db_res, redis_res, ai_res = await asyncio.gather(
+        db_probe_task, redis_probe_task, ai_probe_task, return_exceptions=True
+    )
+    db_status = db_res if isinstance(db_res, dict) else {"status": "error", "error": type(db_res).__name__}
+    redis_status = redis_res if isinstance(redis_res, dict) else {"status": "error", "error": type(redis_res).__name__}
+    ai_status = ai_res if isinstance(ai_res, dict) else {"status": "error", "error": type(ai_res).__name__}
 
     return ok_response(
         {
             "counts": {
-                "agents": agents_count,
-                "workflows": workflows_count,
-                "documents": docs_count,
-                "providers": providers_count,
-                "pending_approvals": pending_approvals,
+                "agents": int(counts_row.agents or 0),
+                "workflows": int(counts_row.workflows or 0),
+                "documents": int(counts_row.documents or 0),
+                "providers": int(counts_row.providers or 0),
+                "pending_approvals": int(counts_row.pending_approvals or 0),
                 "executions_total": total_executions,
             },
             "executions_by_status": by_status,

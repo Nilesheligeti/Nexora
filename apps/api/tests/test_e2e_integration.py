@@ -453,7 +453,7 @@ def test_full_two_service_e2e_lifecycle(tmp_path: Path) -> None:
             assert inbox.status_code == 200
             assert any(a["id"] == ap3_id for a in inbox.json()["data"])
 
-            # Approve resumes the SAME LangGraph checkpoint & persists COMPLETED result + assistant message
+            # Approve returns immediately (non-blocking background resume) & updates DB to COMPLETED
             approve = client.post(
                 f"/v1/workspaces/{ws_id}/approvals/{ap3_id}/approve",
                 headers=_auth(token),
@@ -462,12 +462,21 @@ def test_full_two_service_e2e_lifecycle(tmp_path: Path) -> None:
             assert approve.status_code == 200, approve.text
             assert approve.json()["data"]["status"] == "APPROVED"
             assert approve.json()["data"]["engine_resume"]["dispatched"] is True
-            assert approve.json()["data"]["execution"]["status"] == "COMPLETED"
+            assert approve.json()["data"]["execution"]["status"] in {"RUNNING", "COMPLETED"}
 
-            ex3_after = client.get(f"/v1/workspaces/{ws_id}/executions/{ex3['id']}", headers=_auth(token))
-            assert ex3_after.status_code == 200
-            assert ex3_after.json()["data"]["status"] == "COMPLETED"
-            assert bool(ex3_after.json()["data"]["output_text"])
+            # Wait briefly for the background resume task to finish persisting COMPLETED
+            ex3_after_data = None
+            deadline = time.time() + 15.0
+            while time.time() < deadline:
+                ex3_after = client.get(f"/v1/workspaces/{ws_id}/executions/{ex3['id']}", headers=_auth(token))
+                assert ex3_after.status_code == 200
+                ex3_after_data = ex3_after.json()["data"]
+                if ex3_after_data["status"] == "COMPLETED":
+                    break
+                time.sleep(0.25)
+            assert ex3_after_data is not None
+            assert ex3_after_data["status"] == "COMPLETED", ex3_after_data
+            assert bool(ex3_after_data["output_text"])
 
             # Reject path closes checkpoint cleanly
             run3_rej = client.post(

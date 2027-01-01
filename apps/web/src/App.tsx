@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   Bot,
@@ -9,29 +9,45 @@ import {
   GitBranch,
   History,
   LayoutDashboard,
+  Menu,
   MessageSquareCode,
   Network,
   PlayCircle,
   Settings,
   Wrench,
+  X,
 } from "lucide-react";
-import { fetchMe, loginUser, registerUser } from "./api";
-import { ErrorBanner } from "./components/UI";
-import { AgentStudioPage } from "./pages/AgentStudioPage";
-import { AIChatPage } from "./pages/AIChatPage";
-import { ApprovalsPage } from "./pages/ApprovalsPage";
-import { DashboardPage } from "./pages/DashboardPage";
-import { ExecutionCenterPage } from "./pages/ExecutionCenterPage";
-import { ExecutionHistoryPage } from "./pages/ExecutionHistoryPage";
-import { KnowledgeBasePage } from "./pages/KnowledgeBasePage";
-import { KnowledgeGraphPage } from "./pages/KnowledgeGraphPage";
-import { MarketplacePage } from "./pages/MarketplacePage";
-import { MCPToolsPage } from "./pages/MCPToolsPage";
-import { ModelManagementPage } from "./pages/ModelManagementPage";
-import { MonitoringPage } from "./pages/MonitoringPage";
-import { SettingsPage } from "./pages/SettingsPage";
-import { WorkflowBuilderPage } from "./pages/WorkflowBuilderPage";
+import { clearApiCache, fetchMe, listApprovals, loginUser, registerUser } from "./api";
+import { ErrorBanner, PageSkeleton, ToastProvider } from "./components/UI";
 import type { AuthUser, PageId, WorkspaceSummary } from "./types";
+
+// Code-split all 14 pages so heavy React Flow / graph bundles never slow initial load.
+const DashboardPage = lazy(() => import("./pages/DashboardPage").then((m) => ({ default: m.DashboardPage })));
+const AIChatPage = lazy(() => import("./pages/AIChatPage").then((m) => ({ default: m.AIChatPage })));
+const AgentStudioPage = lazy(() => import("./pages/AgentStudioPage").then((m) => ({ default: m.AgentStudioPage })));
+const MarketplacePage = lazy(() => import("./pages/MarketplacePage").then((m) => ({ default: m.MarketplacePage })));
+const WorkflowBuilderPage = lazy(() =>
+  import("./pages/WorkflowBuilderPage").then((m) => ({ default: m.WorkflowBuilderPage })),
+);
+const ExecutionCenterPage = lazy(() =>
+  import("./pages/ExecutionCenterPage").then((m) => ({ default: m.ExecutionCenterPage })),
+);
+const KnowledgeBasePage = lazy(() =>
+  import("./pages/KnowledgeBasePage").then((m) => ({ default: m.KnowledgeBasePage })),
+);
+const KnowledgeGraphPage = lazy(() =>
+  import("./pages/KnowledgeGraphPage").then((m) => ({ default: m.KnowledgeGraphPage })),
+);
+const MCPToolsPage = lazy(() => import("./pages/MCPToolsPage").then((m) => ({ default: m.MCPToolsPage })));
+const ModelManagementPage = lazy(() =>
+  import("./pages/ModelManagementPage").then((m) => ({ default: m.ModelManagementPage })),
+);
+const ApprovalsPage = lazy(() => import("./pages/ApprovalsPage").then((m) => ({ default: m.ApprovalsPage })));
+const ExecutionHistoryPage = lazy(() =>
+  import("./pages/ExecutionHistoryPage").then((m) => ({ default: m.ExecutionHistoryPage })),
+);
+const MonitoringPage = lazy(() => import("./pages/MonitoringPage").then((m) => ({ default: m.MonitoringPage })));
+const SettingsPage = lazy(() => import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage })));
 
 const NAV_GROUPS: Array<{
   label: string;
@@ -73,12 +89,17 @@ const NAV_GROUPS: Array<{
   },
 ];
 
-export function App() {
+function AppShell() {
   const [token, setToken] = useState(() => localStorage.getItem("agentforge_access_token") ?? "");
   const [user, setUser] = useState<AuthUser | null>(null);
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
   const [activeWs, setActiveWs] = useState(() => localStorage.getItem("agentforge_workspace_id") ?? "");
   const [page, setPage] = useState<PageId>("dashboard");
+  const [pendingCount, setPendingCount] = useState(0);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+
+  const activeWsRef = useRef(activeWs);
+  activeWsRef.current = activeWs;
 
   // Auth form state
   const [authMode, setAuthMode] = useState<"login" | "register">("login");
@@ -90,6 +111,7 @@ export function App() {
 
   const persistSession = useCallback(
     (newToken: string, newUser: AuthUser, newWorkspaces: WorkspaceSummary[]) => {
+      clearApiCache();
       setToken(newToken);
       setUser(newUser);
       setWorkspaces(newWorkspaces);
@@ -104,27 +126,71 @@ export function App() {
   );
 
   const handleLogout = useCallback(() => {
+    clearApiCache();
     setToken("");
     setUser(null);
     setWorkspaces([]);
     setActiveWs("");
+    setPendingCount(0);
+    setDrawerOpen(false);
     localStorage.removeItem("agentforge_access_token");
     localStorage.removeItem("agentforge_workspace_id");
   }, []);
 
+  // Only re-fetch /v1/auth/me when the token changes (never on workspace switches!).
   useEffect(() => {
     if (!token) return;
+    let cancelled = false;
     fetchMe(token)
       .then((res) => {
+        if (cancelled) return;
         setUser(res.data.user);
         setWorkspaces(res.data.workspaces);
-        if (!activeWs && res.data.workspaces[0]?.id) {
-          setActiveWs(res.data.workspaces[0].id);
-          localStorage.setItem("agentforge_workspace_id", res.data.workspaces[0].id);
+        const currentWs = activeWsRef.current;
+        const stillValid = res.data.workspaces.some((w) => w.id === currentWs);
+        if ((!currentWs || !stillValid) && res.data.workspaces[0]?.id) {
+          const fallback = res.data.workspaces[0].id;
+          setActiveWs(fallback);
+          localStorage.setItem("agentforge_workspace_id", fallback);
         }
       })
-      .catch(() => handleLogout());
-  }, [token, activeWs, handleLogout]);
+      .catch(() => {
+        if (!cancelled) handleLogout();
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [token, handleLogout]);
+
+  // Live pending approvals count badge for the sidebar.
+  const refreshPendingCount = useCallback(async () => {
+    if (!token || !activeWs) return;
+    try {
+      const res = await listApprovals(activeWs, token, "PENDING", true);
+      setPendingCount(res.data.length);
+    } catch {
+      /* keep previous count silently */
+    }
+  }, [activeWs, token]);
+
+  useEffect(() => {
+    if (!token || !activeWs || !user) return;
+    void refreshPendingCount();
+    const interval = window.setInterval(() => void refreshPendingCount(), 20_000);
+    return () => window.clearInterval(interval);
+  }, [token, activeWs, user, refreshPendingCount]);
+
+  const handleSelectPage = useCallback((nextPage: PageId) => {
+    setPage(nextPage);
+    setDrawerOpen(false);
+  }, []);
+
+  const handleSwitchWorkspace = useCallback((id: string) => {
+    clearApiCache();
+    setActiveWs(id);
+    setPendingCount(0);
+    localStorage.setItem("agentforge_workspace_id", id);
+  }, []);
 
   const handleAuthSubmit = async () => {
     setAuthError("");
@@ -141,59 +207,98 @@ export function App() {
     }
   };
 
+  const activeWsObj = useMemo(
+    () => workspaces.find((w) => w.id === activeWs),
+    [workspaces, activeWs],
+  );
+
   if (!token || !user || !activeWs) {
     return (
       <main className="auth-screen">
         <section className="card auth-card">
           <div className="brand" style={{ paddingLeft: 0, marginBottom: "1rem" }}>
-            <div className="brand-mark">AF</div>
+            <div className="brand-mark">NX</div>
             <div>
-              <div className="brand-title">AgentForge</div>
+              <div className="brand-title">Nexora</div>
               <div className="brand-sub">Multi-Agent Orchestration Platform</div>
             </div>
           </div>
-          {authError && <div style={{ marginBottom: "0.75rem" }}><ErrorBanner message={authError} /></div>}
-          <label className="field">
-            <span>Email</span>
-            <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@company.com" />
-          </label>
-          <label className="field">
-            <span>Password</span>
-            <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="••••••••" />
-          </label>
-          {authMode === "register" && (
-            <>
-              <label className="field">
-                <span>Display Name</span>
-                <input value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder="Your Name" />
-              </label>
-              <label className="field">
-                <span>Workspace Name (optional)</span>
-                <input value={wsName} onChange={(e) => setWsName(e.target.value)} placeholder="Engineering Lab" />
-              </label>
-            </>
+          {authError && (
+            <div style={{ marginBottom: "0.75rem" }}>
+              <ErrorBanner message={authError} />
+            </div>
           )}
-          <div className="actions" style={{ marginTop: "0.5rem" }}>
-            <button className="btn primary" style={{ flex: 1 }} onClick={() => void handleAuthSubmit()}>
-              {authMode === "login" ? "Sign In" : "Create Account"}
-            </button>
-            <button className="btn" onClick={() => setAuthMode(authMode === "login" ? "register" : "login")}>
-              {authMode === "login" ? "Register" : "Back to Login"}
-            </button>
-          </div>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleAuthSubmit();
+            }}
+          >
+            <label className="field">
+              <span>Email</span>
+              <input
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="you@company.com"
+              />
+            </label>
+            <label className="field">
+              <span>Password</span>
+              <input
+                type="password"
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="••••••••"
+              />
+            </label>
+            {authMode === "register" && (
+              <>
+                <label className="field">
+                  <span>Display Name</span>
+                  <input
+                    required
+                    value={displayName}
+                    onChange={(e) => setDisplayName(e.target.value)}
+                    placeholder="Your Name"
+                  />
+                </label>
+                <label className="field">
+                  <span>Workspace Name (optional)</span>
+                  <input
+                    value={wsName}
+                    onChange={(e) => setWsName(e.target.value)}
+                    placeholder="Engineering Lab"
+                  />
+                </label>
+              </>
+            )}
+            <div className="actions" style={{ marginTop: "0.5rem" }}>
+              <button type="submit" className="btn primary" style={{ flex: 1 }}>
+                {authMode === "login" ? "Sign In" : "Create Account"}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setAuthMode(authMode === "login" ? "register" : "login")}
+              >
+                {authMode === "login" ? "Register" : "Back to Login"}
+              </button>
+            </div>
+          </form>
         </section>
       </main>
     );
   }
 
-  const activeWsObj = workspaces.find((w) => w.id === activeWs);
-
   const renderPage = () => {
     switch (page) {
       case "dashboard":
-        return <DashboardPage ws={activeWs} token={token} onNavigate={setPage} />;
+        return <DashboardPage ws={activeWs} token={token} onNavigate={handleSelectPage} />;
       case "chat":
-        return <AIChatPage ws={activeWs} token={token} />;
+        return <AIChatPage ws={activeWs} token={token} onPendingChange={setPendingCount} />;
       case "studio":
         return <AgentStudioPage ws={activeWs} token={token} />;
       case "marketplace":
@@ -211,7 +316,7 @@ export function App() {
       case "models":
         return <ModelManagementPage ws={activeWs} token={token} />;
       case "approvals":
-        return <ApprovalsPage ws={activeWs} token={token} />;
+        return <ApprovalsPage ws={activeWs} token={token} onPendingChange={setPendingCount} />;
       case "history":
         return <ExecutionHistoryPage ws={activeWs} token={token} />;
       case "monitoring":
@@ -223,10 +328,7 @@ export function App() {
             workspaces={workspaces}
             activeWs={activeWs}
             token={token}
-            onSwitchWorkspace={(id) => {
-              setActiveWs(id);
-              localStorage.setItem("agentforge_workspace_id", id);
-            }}
+            onSwitchWorkspace={handleSwitchWorkspace}
             onLogout={handleLogout}
           />
         );
@@ -235,14 +337,34 @@ export function App() {
 
   return (
     <div className="app-layout">
-      <aside className="sidebar">
-        <div className="brand">
-          <div className="brand-mark">AF</div>
-          <div>
-            <div className="brand-title">AgentForge</div>
-            <div className="brand-sub">{activeWsObj?.name ?? "Workspace"}</div>
+      {drawerOpen && (
+        <button
+          type="button"
+          className="sidebar-backdrop"
+          aria-label="Close navigation menu"
+          onClick={() => setDrawerOpen(false)}
+        />
+      )}
+
+      <aside className={`sidebar ${drawerOpen ? "open" : ""}`} aria-label="Primary navigation">
+        <div className="sidebar-header">
+          <div className="brand">
+            <div className="brand-mark">NX</div>
+            <div>
+              <div className="brand-title">Nexora</div>
+              <div className="brand-sub">{activeWsObj?.name ?? "Workspace"}</div>
+            </div>
           </div>
+          <button
+            type="button"
+            className="btn sm sidebar-close"
+            aria-label="Close navigation"
+            onClick={() => setDrawerOpen(false)}
+          >
+            <X size={15} />
+          </button>
         </div>
+
         {NAV_GROUPS.map((group) => (
           <div key={group.label}>
             <div className="nav-group-label">{group.label}</div>
@@ -252,11 +374,17 @@ export function App() {
                 return (
                   <button
                     key={item.id}
+                    type="button"
                     className={`nav-item ${page === item.id ? "active" : ""}`}
-                    onClick={() => setPage(item.id)}
+                    onClick={() => handleSelectPage(item.id)}
                   >
                     <Icon size={16} />
                     <span>{item.label}</span>
+                    {item.id === "approvals" && pendingCount > 0 && (
+                      <span className="nav-badge" aria-label={`${pendingCount} pending approvals`}>
+                        {pendingCount}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -266,15 +394,37 @@ export function App() {
       </aside>
 
       <div className="main-area">
-        <div className="topbar">
-          <span className="badge info">{activeWsObj?.role ?? "member"}</span>
+        <header className="topbar">
+          <div className="row">
+            <button
+              type="button"
+              className="btn sm menu-toggle"
+              aria-label="Open navigation menu"
+              onClick={() => setDrawerOpen(true)}
+            >
+              <Menu size={16} />
+            </button>
+            <span className="badge info">{activeWsObj?.role ?? "member"}</span>
+          </div>
           <div className="row">
             <span className="hint-muted">{user.email}</span>
-            <button className="btn" onClick={handleLogout}>Sign Out</button>
+            <button type="button" className="btn sm" onClick={handleLogout}>
+              Sign Out
+            </button>
           </div>
-        </div>
-        <main className="page-content">{renderPage()}</main>
+        </header>
+        <main className="page-content">
+          <Suspense fallback={<PageSkeleton />}>{renderPage()}</Suspense>
+        </main>
       </div>
     </div>
+  );
+}
+
+export function App() {
+  return (
+    <ToastProvider>
+      <AppShell />
+    </ToastProvider>
   );
 }

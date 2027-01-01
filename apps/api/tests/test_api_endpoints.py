@@ -358,7 +358,7 @@ def test_full_backend_api_lifecycle_and_rbac(tmp_path: Path) -> None:
         # 6. APPROVAL MANAGEMENT & CANCEL: seed paused run + approval via real DB session
         import asyncio
 
-        async def _verify_encrypted_key_and_seed_approvals() -> tuple[str, str, str]:
+        async def _verify_encrypted_key_and_seed_approvals() -> tuple[str, str, str, str]:
             alice_uid = reg_alice.json()["data"]["user"]["id"]
             async with app.state.db.session_scope() as session:
                 stored_cfg = (
@@ -379,7 +379,13 @@ def test_full_backend_api_lifecycle_and_rbac(tmp_path: Path) -> None:
                     status="WAITING_HITL",
                     input_query="Call external write tool",
                 )
-                session.add_all([ex_a, ex_b])
+                ex_c = Execution(
+                    workspace_id=uuid.UUID(ws_id),
+                    user_id=alice_uid,
+                    status="RUNNING",
+                    input_query="Long running cancellable task",
+                )
+                session.add_all([ex_a, ex_b, ex_c])
                 await session.flush()
 
                 ap_a = ApprovalRequest(
@@ -404,9 +410,9 @@ def test_full_backend_api_lifecycle_and_rbac(tmp_path: Path) -> None:
                 )
                 session.add_all([ap_a, ap_b])
                 await session.flush()
-                return str(ap_a.id), str(ap_b.id), str(ex_a.id)
+                return str(ap_a.id), str(ap_b.id), str(ex_a.id), str(ex_c.id)
 
-        ap_a_id, ap_b_id, ex_a_id = asyncio.run(_verify_encrypted_key_and_seed_approvals())
+        ap_a_id, ap_b_id, ex_a_id, ex_c_id = asyncio.run(_verify_encrypted_key_and_seed_approvals())
 
         pending = client.get(f"/v1/workspaces/{ws_id}/approvals", headers=_auth_header(alice_token))
         assert pending.status_code == 200 and pending.json()["meta"]["total"] == 2
@@ -418,6 +424,17 @@ def test_full_backend_api_lifecycle_and_rbac(tmp_path: Path) -> None:
         )
         assert approved.status_code == 200
         assert approved.json()["data"]["status"] == "APPROVED"
+        assert approved.json()["data"]["engine_resume"]["background"] is True
+        assert approved.json()["data"]["execution"]["status"] == "RUNNING"
+
+        # Background resume runs in TestClient against unreachable engine and honestly marks FAILED
+        ex_a_after = client.get(
+            f"/v1/workspaces/{ws_id}/executions/{ex_a_id}",
+            headers=_auth_header(alice_token),
+        )
+        assert ex_a_after.status_code == 200
+        assert ex_a_after.json()["data"]["status"] == "FAILED"
+        assert ex_a_after.json()["data"]["error_code"] == "RESUME_FAILED"
 
         # Double approval returns 409 Conflict
         dup_approve = client.post(
@@ -427,9 +444,16 @@ def test_full_backend_api_lifecycle_and_rbac(tmp_path: Path) -> None:
         )
         assert dup_approve.status_code == 409
 
-        # Cancel now-RUNNING execution
-        cancelled = client.post(
+        # Cancelling a terminal (FAILED) execution returns 409 Conflict
+        cancel_failed = client.post(
             f"/v1/workspaces/{ws_id}/executions/{ex_a_id}/cancel",
+            headers=_auth_header(alice_token),
+        )
+        assert cancel_failed.status_code == 409
+
+        # Cancel an active RUNNING execution succeeds
+        cancelled = client.post(
+            f"/v1/workspaces/{ws_id}/executions/{ex_c_id}/cancel",
             headers=_auth_header(alice_token),
         )
         assert cancelled.status_code == 200

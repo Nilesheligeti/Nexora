@@ -11,7 +11,7 @@ import {
   type Edge,
   type Node,
 } from "@xyflow/react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   createWorkflow,
   getWorkflow,
@@ -20,7 +20,7 @@ import {
   startExecution,
   validateWorkflowGraph,
 } from "../api";
-import { ErrorBanner, PageHeader } from "../components/UI";
+import { ErrorBanner, PageHeader, useToast } from "../components/UI";
 import type { WorkflowRecord } from "../types";
 
 const NODE_PALETTE = [
@@ -36,6 +36,7 @@ const NODE_PALETTE = [
 ];
 
 export function WorkflowBuilderPage({ ws, token }: { ws: string; token: string }) {
+  const { notify } = useToast();
   const [workflows, setWorkflows] = useState<WorkflowRecord[]>([]);
   const [activeId, setActiveId] = useState<string>("");
   const [newName, setNewName] = useState("");
@@ -50,7 +51,6 @@ export function WorkflowBuilderPage({ ws, token }: { ws: string; token: string }
   ]);
   const [edgeCondition, setEdgeCondition] = useState("");
   const [execQuery, setExecQuery] = useState("Research and verify our workspace policies.");
-  const [msg, setMsg] = useState("");
   const [error, setError] = useState("");
 
   const refreshList = useCallback(async () => {
@@ -66,36 +66,39 @@ export function WorkflowBuilderPage({ ws, token }: { ws: string; token: string }
     void refreshList();
   }, [refreshList]);
 
-  const loadWorkflow = async (id: string) => {
-    setActiveId(id);
-    if (!id) return;
-    try {
-      const res = await getWorkflow(ws, id, token);
-      const wf = res.data;
-      if (wf.nodes && wf.nodes.length > 0) {
-        setNodes(
-          wf.nodes.map((n) => ({
-            id: n.node_key,
-            position: { x: n.position_x, y: n.position_y },
-            data: { label: n.label, nodeType: n.node_type, agent_id: n.agent_id },
-          })),
-        );
+  const loadWorkflow = useCallback(
+    async (id: string) => {
+      setActiveId(id);
+      if (!id) return;
+      try {
+        const res = await getWorkflow(ws, id, token);
+        const wf = res.data;
+        if (wf.nodes && wf.nodes.length > 0) {
+          setNodes(
+            wf.nodes.map((n) => ({
+              id: n.node_key,
+              position: { x: n.position_x, y: n.position_y },
+              data: { label: n.label, nodeType: n.node_type, agent_id: n.agent_id },
+            })),
+          );
+        }
+        if (wf.edges) {
+          setEdges(
+            wf.edges.map((e) => ({
+              id: e.edge_key,
+              source: e.source_key,
+              target: e.target_key,
+              label: e.label || e.condition_expression || "",
+              data: { condition_expression: e.condition_expression },
+            })),
+          );
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to load workflow graph.");
       }
-      if (wf.edges) {
-        setEdges(
-          wf.edges.map((e) => ({
-            id: e.edge_key,
-            source: e.source_key,
-            target: e.target_key,
-            label: e.label || e.condition_expression || "",
-            data: { condition_expression: e.condition_expression },
-          })),
-        );
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load workflow graph.");
-    }
-  };
+    },
+    [setEdges, setNodes, token, ws],
+  );
 
   const onConnect = useCallback(
     (conn: Connection) => {
@@ -114,83 +117,116 @@ export function WorkflowBuilderPage({ ws, token }: { ws: string; token: string }
     [setEdges, edgeCondition],
   );
 
-  const addPaletteNode = (nodeType: string, label: string) => {
-    const id = `${nodeType}_${nodes.length + 1}`;
-    setNodes((nds) => [
-      ...nds,
-      {
-        id,
-        position: { x: 180 + (nodes.length % 4) * 140, y: 80 + Math.floor(nodes.length / 4) * 110 },
-        data: { label: `${label} (${id})`, nodeType },
-      },
-    ]);
-  };
+  const addPaletteNode = useCallback(
+    (nodeType: string, label: string) => {
+      setNodes((nds) => {
+        const id = `${nodeType}_${nds.length + 1}`;
+        return [
+          ...nds,
+          {
+            id,
+            position: { x: 180 + (nds.length % 4) * 140, y: 80 + Math.floor(nds.length / 4) * 110 },
+            data: { label: `${label} (${id})`, nodeType },
+          },
+        ];
+      });
+    },
+    [setNodes],
+  );
 
-  const toGraphPayload = () => ({
-    nodes: nodes.map((n) => ({
-      node_key: n.id,
-      node_type: String((n.data as { nodeType?: string }).nodeType || "agent"),
-      label: String((n.data as { label?: string }).label || n.id),
-      position_x: n.position.x,
-      position_y: n.position.y,
-    })),
-    edges: edges.map((e) => ({
-      edge_key: e.id,
-      source_key: e.source,
-      target_key: e.target,
-      label: typeof e.label === "string" ? e.label : "",
-      condition_expression: ((e.data as { condition_expression?: string | null })?.condition_expression) ?? null,
-    })),
-  });
+  const graphPayload = useMemo(
+    () => ({
+      nodes: nodes.map((n) => ({
+        node_key: n.id,
+        node_type: String((n.data as { nodeType?: string }).nodeType || "agent"),
+        label: String((n.data as { label?: string }).label || n.id),
+        position_x: n.position.x,
+        position_y: n.position.y,
+      })),
+      edges: edges.map((e) => ({
+        edge_key: e.id,
+        source_key: e.source,
+        target_key: e.target,
+        label: typeof e.label === "string" ? e.label : "",
+        condition_expression:
+          ((e.data as { condition_expression?: string | null })?.condition_expression) ?? null,
+      })),
+    }),
+    [edges, nodes],
+  );
 
-  const handleCreate = async () => {
+  const handleCreate = useCallback(async () => {
     if (!newName.trim()) return;
     setError("");
-    const slug = newName.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || `wf-${Date.now()}`;
+    const slug =
+      newName.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || `wf-${Date.now()}`;
     try {
       const res = await createWorkflow(ws, token, { slug, name: newName.trim() });
       setActiveId(res.data.id);
       setNewName("");
-      setMsg(`Created workflow '${res.data.name}'.`);
+      notify(`Created workflow '${res.data.name}'.`, "success");
       await refreshList();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to create workflow.");
+      const message = err instanceof Error ? err.message : "Failed to create workflow.";
+      setError(message);
+      notify(message, "error");
     }
-  };
+  }, [newName, notify, refreshList, token, ws]);
 
-  const handleValidate = async () => {
+  const handleValidate = useCallback(async () => {
     if (!activeId) return setError("Select or create a workflow first.");
     setError("");
     try {
-      const res = await validateWorkflowGraph(ws, activeId, token, toGraphPayload());
-      if (res.data.valid) setMsg(`Workflow DAG valid (${res.data.warnings.length} warning(s)).`);
-      else setError(res.data.errors.map((e) => e.message).join(" | "));
+      const res = await validateWorkflowGraph(ws, activeId, token, graphPayload);
+      if (res.data.valid) {
+        notify(`Workflow DAG valid (${res.data.warnings.length} warning(s)).`, "success");
+      } else {
+        const msg = res.data.errors.map((e) => e.message).join(" | ");
+        setError(msg);
+        notify(msg, "error");
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Validation failed.");
+      const message = err instanceof Error ? err.message : "Validation failed.";
+      setError(message);
+      notify(message, "error");
     }
-  };
+  }, [activeId, graphPayload, notify, token, ws]);
 
-  const handleSave = async () => {
+  const handleSave = useCallback(async () => {
     if (!activeId) return setError("Select or create a workflow first.");
     setError("");
     try {
-      const res = await saveWorkflowGraph(ws, activeId, token, toGraphPayload());
-      setMsg(`Saved graph version v${res.data.version_number}.`);
+      const res = await saveWorkflowGraph(ws, activeId, token, graphPayload);
+      notify(`Saved graph version v${res.data.version_number}.`, "success");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Save failed.");
+      const message = err instanceof Error ? err.message : "Save failed.";
+      setError(message);
+      notify(message, "error");
     }
-  };
+  }, [activeId, graphPayload, notify, token, ws]);
 
-  const handleExecute = async () => {
+  const handleExecute = useCallback(async () => {
     if (!activeId) return setError("Select or create a workflow first.");
     setError("");
     try {
       const res = await startExecution(ws, token, { workflow_id: activeId, input_query: execQuery });
-      setMsg(`Workflow execution started: ${res.data.id} (${res.data.status})`);
+      notify(`Workflow execution started (${res.data.status}).`, "info");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Execution failed.");
+      const message = err instanceof Error ? err.message : "Execution failed.";
+      setError(message);
+      notify(message, "error");
     }
-  };
+  }, [activeId, execQuery, notify, token, ws]);
+
+  const paletteButtons = useMemo(
+    () =>
+      NODE_PALETTE.map((item) => (
+        <button key={item.type} type="button" className="btn sm" onClick={() => addPaletteNode(item.type, item.label)}>
+          + {item.label}
+        </button>
+      )),
+    [addPaletteNode],
+  );
 
   return (
     <>
@@ -199,12 +235,11 @@ export function WorkflowBuilderPage({ ws, token }: { ws: string; token: string }
         subtitle="Visual React Flow DAG editor supporting parallel branches, conditional edges, validation, persistence, and execution."
       />
       {error && <ErrorBanner message={error} />}
-      {msg && <div className="banner-ok">{msg}</div>}
 
       <section className="card">
         <div className="row">
           <select
-            style={{ background: "var(--bg-canvas)", border: "1px solid var(--border)", borderRadius: "8px", padding: "0.5rem", color: "var(--text-primary)" }}
+            className="input-inline"
             value={activeId}
             onChange={(e) => void loadWorkflow(e.target.value)}
           >
@@ -216,39 +251,45 @@ export function WorkflowBuilderPage({ ws, token }: { ws: string; token: string }
             ))}
           </select>
           <input
-            style={{ background: "var(--bg-canvas)", border: "1px solid var(--border)", borderRadius: "8px", padding: "0.5rem", color: "var(--text-primary)" }}
+            className="input-inline"
             value={newName}
             onChange={(e) => setNewName(e.target.value)}
             placeholder="New workflow name"
           />
-          <button className="btn" onClick={() => void handleCreate()}>Create</button>
-          <button className="btn" onClick={() => void handleValidate()}>Validate DAG</button>
-          <button className="btn primary" onClick={() => void handleSave()}>Save Graph</button>
+          <button type="button" className="btn" onClick={() => void handleCreate()}>
+            Create
+          </button>
+          <button type="button" className="btn" onClick={() => void handleValidate()}>
+            Validate DAG
+          </button>
+          <button type="button" className="btn primary" onClick={() => void handleSave()}>
+            Save Graph
+          </button>
         </div>
 
         <div className="row" style={{ marginTop: "0.75rem" }}>
           <span className="hint-muted">Add Node:</span>
-          {NODE_PALETTE.map((item) => (
-            <button key={item.type} className="btn" onClick={() => addPaletteNode(item.type, item.label)}>
-              + {item.label}
-            </button>
-          ))}
+          {paletteButtons}
         </div>
 
         <div className="row" style={{ marginTop: "0.75rem" }}>
           <input
-            style={{ background: "var(--bg-canvas)", border: "1px solid var(--border)", borderRadius: "8px", padding: "0.45rem 0.65rem", color: "var(--text-primary)", width: "260px" }}
+            className="input-inline"
+            style={{ width: "260px" }}
             value={edgeCondition}
             onChange={(e) => setEdgeCondition(e.target.value)}
             placeholder="Edge condition label (optional)"
           />
           <input
-            style={{ flex: 1, background: "var(--bg-canvas)", border: "1px solid var(--border)", borderRadius: "8px", padding: "0.45rem 0.65rem", color: "var(--text-primary)" }}
+            className="input-inline"
+            style={{ flex: 1 }}
             value={execQuery}
             onChange={(e) => setExecQuery(e.target.value)}
             placeholder="Test input query..."
           />
-          <button className="btn primary" onClick={() => void handleExecute()}>Execute Workflow</button>
+          <button type="button" className="btn primary" onClick={() => void handleExecute()}>
+            Execute Workflow
+          </button>
         </div>
       </section>
 

@@ -1,11 +1,12 @@
-"""HITL approval management routes (list pending, atomic approve/reject)."""
+"""HITL approval management routes (list pending, atomic non-blocking approve/reject)."""
 
 from __future__ import annotations
 
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from agentforge_common.logging import get_logger
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,6 +16,8 @@ from app.execution_sync import apply_engine_result
 from app.models import ApprovalRequest
 from app.repositories import ApprovalRepository, ConflictError, ExecutionRepository, NotFoundError
 from app.security import WorkspaceContext, get_db, require_workspace_role
+
+logger = get_logger("agentforge.api.approvals")
 
 router = APIRouter(prefix="/v1/workspaces/{workspace_id}/approvals", tags=["approvals"])
 
@@ -44,6 +47,84 @@ def _serialize_approval(a: ApprovalRequest) -> dict[str, Any]:
     }
 
 
+async def _resume_execution_background(
+    *,
+    db_manager,
+    ai_client,
+    workspace_id: uuid.UUID,
+    user_id: str,
+    execution_id: uuid.UUID,
+    approval_id: uuid.UUID,
+    action: str,
+    reason: str,
+    edited_payload: dict[str, Any] | None = None,
+) -> None:
+    """Resume (or close on reject) the AI Engine checkpoint outside the HTTP response path."""
+    decision: dict[str, Any] = {
+        "approval_id": str(approval_id),
+        "action": action,
+        "reason": reason,
+    }
+    if edited_payload is not None:
+        decision["edited_payload"] = edited_payload
+
+    try:
+        resume = await ai_client.resume_execution(
+            workspace_id=str(workspace_id),
+            user_id=user_id,
+            run_id=str(execution_id),
+            decision=decision,
+        )
+    except Exception as exc:
+        logger.warning("Background resume failed for execution %s: %s", execution_id, type(exc).__name__)
+        resume = {"ok": False, "detail": type(exc).__name__}
+
+    if action == "reject":
+        if not resume.get("ok"):
+            logger.debug("Reject notification for execution %s not delivered: %s", execution_id, resume.get("detail"))
+        return
+
+    try:
+        async with db_manager.session_scope() as bg_session:
+            exec_repo = ExecutionRepository(bg_session)
+            ex = await exec_repo.get_by_id(workspace_id, execution_id)
+            if ex is None:
+                return
+            if resume.get("ok"):
+                await apply_engine_result(
+                    bg_session,
+                    exec_repo,
+                    ex,
+                    resume.get("data") or {},
+                    workspace_id=workspace_id,
+                    user_id=user_id,
+                    is_resume=True,
+                )
+            else:
+                detail = str(resume.get("detail") or "AI engine resume failed.")
+                await exec_repo.update_state(
+                    workspace_id,
+                    execution_id,
+                    status="FAILED",
+                    error_code="RESUME_FAILED",
+                    error_message=detail,
+                )
+                await exec_repo.append_event(
+                    workspace_id,
+                    execution_id,
+                    event_type="execution.failed",
+                    payload={"error_code": "RESUME_FAILED", "detail": detail},
+                )
+                await exec_repo.append_log(
+                    workspace_id,
+                    execution_id,
+                    level="ERROR",
+                    message=f"Background resume failed for approval {approval_id}: {detail}",
+                )
+    except Exception:
+        logger.exception("Failed persisting background resume result for execution %s", execution_id)
+
+
 @router.get("")
 async def list_approvals(
     status_filter: str = Query(default="PENDING", alias="status"),
@@ -70,6 +151,7 @@ async def approve_execution(
     approval_id: uuid.UUID,
     payload: ApprovalDecisionRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
     ctx: WorkspaceContext = Depends(require_workspace_role("viewer")),
     session: AsyncSession = Depends(get_db),
 ):
@@ -106,45 +188,27 @@ async def approve_execution(
         ctx.workspace_id,
         decided.execution_id,
         level="INFO",
-        message=f"Approval {decided.id} approved by {ctx.user.id}.",
+        message=f"Approval {decided.id} approved by {ctx.user.id}; resuming in background.",
+    )
+    # Commit BEFORE returning & spawning background task so DB readers see APPROVED immediately.
+    await session.commit()
+
+    background_tasks.add_task(
+        _resume_execution_background,
+        db_manager=request.app.state.db,
+        ai_client=request.app.state.ai_client,
+        workspace_id=ctx.workspace_id,
+        user_id=str(ctx.user.id),
+        execution_id=decided.execution_id,
+        approval_id=decided.id,
+        action="approve",
+        reason=payload.reason,
+        edited_payload=payload.edited_payload,
     )
 
-    resume = await request.app.state.ai_client.resume_execution(
-        workspace_id=str(ctx.workspace_id),
-        user_id=str(ctx.user.id),
-        run_id=str(decided.execution_id),
-        decision={
-            "approval_id": str(decided.id),
-            "action": "approve",
-            "reason": payload.reason,
-            "edited_payload": payload.edited_payload,
-        },
-    )
     data = _serialize_approval(decided)
-    data["engine_resume"] = {
-        "dispatched": bool(resume.get("ok")),
-        "detail": resume.get("detail") if not resume.get("ok") else None,
-    }
-    if resume.get("ok"):
-        ex = await exec_repo.get_by_id(ctx.workspace_id, decided.execution_id)
-        if ex is not None:
-            sync_meta = await apply_engine_result(
-                session,
-                exec_repo,
-                ex,
-                resume.get("data") or {},
-                workspace_id=ctx.workspace_id,
-                user_id=str(ctx.user.id),
-                is_resume=True,
-            )
-            data["execution"] = {
-                "id": str(ex.id),
-                "status": ex.status,
-                "output_text": ex.output_text,
-                "evaluation_score": ex.evaluation_score,
-                "citations": sync_meta["citations"],
-                "pending_approval": sync_meta["approval"],
-            }
+    data["engine_resume"] = {"dispatched": True, "background": True, "detail": None}
+    data["execution"] = {"id": str(decided.execution_id), "status": "RUNNING"}
     return ok_response(data)
 
 
@@ -153,6 +217,7 @@ async def reject_execution(
     approval_id: uuid.UUID,
     payload: ApprovalDecisionRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
     ctx: WorkspaceContext = Depends(require_workspace_role("viewer")),
     session: AsyncSession = Depends(get_db),
 ):
@@ -190,20 +255,21 @@ async def reject_execution(
         level="WARNING",
         message=f"Approval {decided.id} rejected by {ctx.user.id}; execution cancelled.",
     )
-    # Notify AI engine so the paused LangGraph checkpoint exits cleanly instead of dangling.
-    resume = await request.app.state.ai_client.resume_execution(
-        workspace_id=str(ctx.workspace_id),
+    await session.commit()
+
+    background_tasks.add_task(
+        _resume_execution_background,
+        db_manager=request.app.state.db,
+        ai_client=request.app.state.ai_client,
+        workspace_id=ctx.workspace_id,
         user_id=str(ctx.user.id),
-        run_id=str(decided.execution_id),
-        decision={
-            "approval_id": str(decided.id),
-            "action": "reject",
-            "reason": payload.reason,
-        },
+        execution_id=decided.execution_id,
+        approval_id=decided.id,
+        action="reject",
+        reason=payload.reason,
     )
+
     data = _serialize_approval(decided)
-    data["engine_resume"] = {
-        "dispatched": bool(resume.get("ok")),
-        "detail": resume.get("detail") if not resume.get("ok") else None,
-    }
+    data["engine_resume"] = {"dispatched": True, "background": True, "detail": None}
+    data["execution"] = {"id": str(decided.execution_id), "status": "CANCELLED"}
     return ok_response(data)

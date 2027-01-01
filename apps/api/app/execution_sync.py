@@ -6,6 +6,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import ApprovalRequest, Execution, Message
@@ -149,41 +150,68 @@ async def apply_engine_result(
         risk = raw_risk if raw_risk in _VALID_RISK_LEVELS else "medium"
         summary = str(int_dict.get("summary") or f"Approval required for execution {execution.id}")
 
-        ap = ApprovalRequest(
-            workspace_id=workspace_id,
-            execution_id=execution.id,
-            requested_for_user=user_id,
-            kind=kind,
-            risk_level=risk,
-            summary=summary,
-            preview_payload=int_dict,
-            status="PENDING",
-            expires_at=datetime.now(UTC) + timedelta(hours=1),
-        )
-        session.add(ap)
-        await session.flush()
-        created_approval = {
-            "id": str(ap.id),
-            "kind": ap.kind,
-            "risk_level": ap.risk_level,
-            "summary": ap.summary,
-            "status": ap.status,
-            "expires_at": ap.expires_at.isoformat(),
-        }
-        await exec_repo.append_event(
-            workspace_id,
-            execution.id,
-            event_type="execution.waiting_hitl",
-            node_key="human_approval_agent",
-            payload={"approval_id": str(ap.id), "kind": ap.kind, "risk_level": ap.risk_level, "summary": ap.summary},
-        )
-        await exec_repo.append_log(
-            workspace_id,
-            execution.id,
-            level="WARNING",
-            node_key="human_approval_agent",
-            message=f"Execution paused waiting for human approval ({ap.id}): {ap.summary}",
-        )
+        # Prevent duplicate PENDING cards or re-opening an already APPROVED/REJECTED gate for this step.
+        existing_ap = (
+            await session.execute(
+                select(ApprovalRequest)
+                .where(
+                    ApprovalRequest.workspace_id == workspace_id,
+                    ApprovalRequest.execution_id == execution.id,
+                    ApprovalRequest.kind == kind,
+                    ApprovalRequest.summary == summary,
+                    ApprovalRequest.status.in_(("PENDING", "APPROVED", "REJECTED")),
+                )
+                .order_by(ApprovalRequest.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+
+        if existing_ap is not None:
+            if existing_ap.status == "PENDING":
+                created_approval = {
+                    "id": str(existing_ap.id),
+                    "kind": existing_ap.kind,
+                    "risk_level": existing_ap.risk_level,
+                    "summary": existing_ap.summary,
+                    "status": existing_ap.status,
+                    "expires_at": existing_ap.expires_at.isoformat(),
+                }
+        else:
+            ap = ApprovalRequest(
+                workspace_id=workspace_id,
+                execution_id=execution.id,
+                requested_for_user=user_id,
+                kind=kind,
+                risk_level=risk,
+                summary=summary,
+                preview_payload=int_dict,
+                status="PENDING",
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+            )
+            session.add(ap)
+            await session.flush()
+            created_approval = {
+                "id": str(ap.id),
+                "kind": ap.kind,
+                "risk_level": ap.risk_level,
+                "summary": ap.summary,
+                "status": ap.status,
+                "expires_at": ap.expires_at.isoformat(),
+            }
+            await exec_repo.append_event(
+                workspace_id,
+                execution.id,
+                event_type="execution.waiting_hitl",
+                node_key="human_approval_agent",
+                payload={"approval_id": str(ap.id), "kind": ap.kind, "risk_level": ap.risk_level, "summary": ap.summary},
+            )
+            await exec_repo.append_log(
+                workspace_id,
+                execution.id,
+                level="WARNING",
+                node_key="human_approval_agent",
+                message=f"Execution paused waiting for human approval ({ap.id}): {ap.summary}",
+            )
     elif new_status == "COMPLETED":
         await exec_repo.append_event(
             workspace_id,

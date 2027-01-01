@@ -24,6 +24,31 @@ import type {
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? "/api").replace(/\/$/, "");
 
+// Lightweight in-memory stale-while-revalidate cache for sidebar tab switches.
+const GET_CACHE_TTL_MS = 10_000;
+const getCache = new Map<string, { at: number; data: unknown }>();
+
+export function clearApiCache(prefix = ""): void {
+  if (!prefix) {
+    getCache.clear();
+    return;
+  }
+  for (const key of getCache.keys()) {
+    if (key.includes(prefix)) getCache.delete(key);
+  }
+}
+
+async function cachedGet<T>(path: string, token: string, ttlMs = GET_CACHE_TTL_MS): Promise<T> {
+  const key = `${token.slice(-12)}:${path}`;
+  const hit = getCache.get(key);
+  if (hit && Date.now() - hit.at < ttlMs) {
+    return hit.data as T;
+  }
+  const data = await request<T>(path, {}, token);
+  getCache.set(key, { at: Date.now(), data });
+  return data;
+}
+
 async function request<T>(path: string, init: RequestInit = {}, token?: string): Promise<T> {
   const headers = new Headers(init.headers);
   if (token) headers.set("Authorization", `Bearer ${token}`);
@@ -73,58 +98,76 @@ export const fetchMembers = (ws: string, token: string) =>
 
 // Monitoring & Marketplace
 export const fetchMonitoringSummary = (ws: string, token: string) =>
-  request<{ data: MonitoringSummary }>(`/v1/workspaces/${ws}/monitoring/summary`, {}, token);
+  cachedGet<{ data: MonitoringSummary }>(`/v1/workspaces/${ws}/monitoring/summary`, token, 8_000);
 
 export const fetchMarketplace = (ws: string, token: string) =>
-  request<{ data: MarketplaceAgent[] }>(`/v1/workspaces/${ws}/marketplace`, {}, token);
+  cachedGet<{ data: MarketplaceAgent[] }>(`/v1/workspaces/${ws}/marketplace`, token, 30_000);
 
 // Agents
 export const listAgents = (ws: string, token: string) =>
-  request<{ data: AgentRecord[]; meta: { total: number } }>(`/v1/workspaces/${ws}/agents`, {}, token);
+  cachedGet<{ data: AgentRecord[]; meta: { total: number } }>(`/v1/workspaces/${ws}/agents`, token, 15_000);
 
 export const getAgent = (ws: string, id: string, token: string) =>
   request<{ data: AgentRecord }>(`/v1/workspaces/${ws}/agents/${id}`, {}, token);
 
-export const createAgent = (ws: string, token: string, payload: Record<string, unknown>) =>
-  request<{ data: AgentRecord }>(`/v1/workspaces/${ws}/agents`, { method: "POST", body: JSON.stringify(payload) }, token);
+export const createAgent = async (ws: string, token: string, payload: Record<string, unknown>) => {
+  const res = await request<{ data: AgentRecord }>(`/v1/workspaces/${ws}/agents`, { method: "POST", body: JSON.stringify(payload) }, token);
+  clearApiCache(`/v1/workspaces/${ws}/`);
+  return res;
+};
 
-export const updateAgent = (ws: string, id: string, token: string, payload: Record<string, unknown>) =>
-  request<{ data: AgentRecord }>(
+export const updateAgent = async (ws: string, id: string, token: string, payload: Record<string, unknown>) => {
+  const res = await request<{ data: AgentRecord }>(
     `/v1/workspaces/${ws}/agents/${id}`,
     { method: "PATCH", body: JSON.stringify(payload) },
     token,
   );
+  clearApiCache(`/v1/workspaces/${ws}/`);
+  return res;
+};
 
-export const deleteAgent = (ws: string, id: string, token: string) =>
-  request<{ data: { deleted: boolean } }>(`/v1/workspaces/${ws}/agents/${id}`, { method: "DELETE" }, token);
+export const deleteAgent = async (ws: string, id: string, token: string) => {
+  const res = await request<{ data: { deleted: boolean } }>(`/v1/workspaces/${ws}/agents/${id}`, { method: "DELETE" }, token);
+  clearApiCache(`/v1/workspaces/${ws}/`);
+  return res;
+};
 
-export const duplicateAgent = (ws: string, id: string, token: string, slug: string, name: string) =>
-  request<{ data: AgentRecord }>(
+export const duplicateAgent = async (ws: string, id: string, token: string, slug: string, name: string) => {
+  const res = await request<{ data: AgentRecord }>(
     `/v1/workspaces/${ws}/agents/${id}/duplicate`,
     { method: "POST", body: JSON.stringify({ slug, name }) },
     token,
   );
+  clearApiCache(`/v1/workspaces/${ws}/`);
+  return res;
+};
 
 // Workflows
 export const listWorkflows = (ws: string, token: string) =>
-  request<{ data: WorkflowRecord[] }>(`/v1/workspaces/${ws}/workflows`, {}, token);
+  cachedGet<{ data: WorkflowRecord[] }>(`/v1/workspaces/${ws}/workflows`, token, 15_000);
 
 export const getWorkflow = (ws: string, id: string, token: string) =>
   request<{ data: WorkflowRecord }>(`/v1/workspaces/${ws}/workflows/${id}`, {}, token);
 
-export const createWorkflow = (ws: string, token: string, payload: { slug: string; name: string; description?: string }) =>
-  request<{ data: WorkflowRecord }>(
+export const createWorkflow = async (ws: string, token: string, payload: { slug: string; name: string; description?: string }) => {
+  const res = await request<{ data: WorkflowRecord }>(
     `/v1/workspaces/${ws}/workflows`,
     { method: "POST", body: JSON.stringify(payload) },
     token,
   );
+  clearApiCache(`/v1/workspaces/${ws}/`);
+  return res;
+};
 
-export const saveWorkflowGraph = (ws: string, id: string, token: string, payload: Record<string, unknown>) =>
-  request<{ data: { workflow_id: string; version_number: number; validation: { valid: boolean; errors: Array<{ message: string }> } } }>(
+export const saveWorkflowGraph = async (ws: string, id: string, token: string, payload: Record<string, unknown>) => {
+  const res = await request<{ data: { workflow_id: string; version_number: number; validation: { valid: boolean; errors: Array<{ message: string }> } } }>(
     `/v1/workspaces/${ws}/workflows/${id}/graph`,
     { method: "PUT", body: JSON.stringify(payload) },
     token,
   );
+  clearApiCache(`/v1/workspaces/${ws}/`);
+  return res;
+};
 
 export const validateWorkflowGraph = (ws: string, id: string, token: string, payload: Record<string, unknown>) =>
   request<{ data: { valid: boolean; errors: Array<{ code: string; message: string }>; warnings: Array<{ code: string; message: string }> } }>(
@@ -204,22 +247,34 @@ export const testSavedProvider = (ws: string, token: string, providerId: string)
   );
 
 // Approvals
-export const listApprovals = (ws: string, token: string, status = "PENDING") =>
-  request<{ data: ApprovalItem[] }>(`/v1/workspaces/${ws}/approvals?status=${status}`, {}, token);
+export const listApprovals = (ws: string, token: string, status = "PENDING", bypassCache = false) => {
+  const path = `/v1/workspaces/${ws}/approvals?status=${status}`;
+  return bypassCache
+    ? request<{ data: ApprovalItem[] }>(path, {}, token)
+    : cachedGet<{ data: ApprovalItem[] }>(path, token, 5_000);
+};
 
-export const approveItem = (ws: string, id: string, token: string, reason = "") =>
-  request<{ data: ApprovalItem }>(
+export const approveItem = async (ws: string, id: string, token: string, reason = "") => {
+  const res = await request<{ data: ApprovalItem & { execution?: { id: string; status: string } } }>(
     `/v1/workspaces/${ws}/approvals/${id}/approve`,
     { method: "POST", body: JSON.stringify({ reason }) },
     token,
   );
+  clearApiCache(`/v1/workspaces/${ws}/approvals`);
+  clearApiCache(`/v1/workspaces/${ws}/monitoring`);
+  return res;
+};
 
-export const rejectItem = (ws: string, id: string, token: string, reason = "") =>
-  request<{ data: ApprovalItem }>(
+export const rejectItem = async (ws: string, id: string, token: string, reason = "") => {
+  const res = await request<{ data: ApprovalItem & { execution?: { id: string; status: string } } }>(
     `/v1/workspaces/${ws}/approvals/${id}/reject`,
     { method: "POST", body: JSON.stringify({ reason }) },
     token,
   );
+  clearApiCache(`/v1/workspaces/${ws}/approvals`);
+  clearApiCache(`/v1/workspaces/${ws}/monitoring`);
+  return res;
+};
 
 // Knowledge Base & Knowledge Graph
 export const listDocuments = (ws: string, token: string) =>
